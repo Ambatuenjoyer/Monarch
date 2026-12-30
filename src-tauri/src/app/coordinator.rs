@@ -147,6 +147,11 @@ impl Controller {
         let mut recovery_id = None;
         let mut watchdog = ConfirmationWatchdog::new(Instant::now());
         let mut connections = ConnectionMonitor::default();
+        // External profile selections remain authoritative until another manual
+        // display operation. Keep recovery separate from the desired profile.
+        let mut desired_profile: Option<String> = None;
+        let mut applied_layout: Option<Layout> = None;
+        let mut last_attempt = Instant::now();
         let _ = connections.poll(&mut manager, Instant::now());
         loop {
             let pending = manager.pending_confirmation_started_at();
@@ -178,10 +183,35 @@ impl Controller {
             match receiver.recv_timeout(Duration::from_millis(50)) {
                 Ok(request) => {
                     connections.reset();
+                    match &request.operation {
+                        Operation::ApplyProfile(name, true) => {
+                            desired_profile = Some(name.clone());
+                            applied_layout = None;
+                        }
+                        Operation::ApplyProfile(_, false) | Operation::Toggle(_, _)
+                        | Operation::ApplyLayout(_) | Operation::Restore | Operation::Rollback => {
+                            desired_profile = None;
+                            applied_layout = None;
+                        }
+                        Operation::DeleteProfile(name) if desired_profile.as_ref() == Some(name) => {
+                            desired_profile = None;
+                            applied_layout = None;
+                        }
+                        _ => {}
+                    }
+                    let is_profile = matches!(&request.operation, Operation::ApplyProfile(_, true));
                     let result = self.perform(&app, &mut manager, request.operation);
+                    if is_profile {
+                        last_attempt = Instant::now();
+                        if result.is_ok() {
+                            applied_layout = manager.get_layout().ok();
+                        }
+                    }
                     // Adopt the result of explicit actions, including confirmed
                     // toggles and rollbacks, before handling their broadcasts.
-                    let _ = connections.poll(&mut manager, Instant::now());
+                    if desired_profile.is_none() {
+                        let _ = connections.poll(&mut manager, Instant::now());
+                    }
                     if let Err(error) = &result {
                         crate::diagnostics::log(format!("operation:failed:{error}"));
                     }
@@ -208,13 +238,31 @@ impl Controller {
                 if self.invalidate.swap(false, Ordering::AcqRel) {
                     let _ = manager.invalidate_backend_cache();
                 }
-                match connections.poll(&mut manager, Instant::now()) {
+                if let Some(name) = desired_profile.clone() {
+                    connections.reset();
+                    if !manager.has_pending_confirmation()
+                        && last_attempt.elapsed() >= Duration::from_secs(5)
+                    {
+                        if let Ok(current) = manager.get_layout() {
+                            if applied_layout.as_ref() != Some(&current) {
+                                last_attempt = Instant::now();
+                                match self.perform(&app, &mut manager, Operation::ApplyProfile(name, true)) {
+                                    Ok(()) => applied_layout = manager.get_layout().ok(),
+                                    Err(error) => {
+                                        applied_layout = None;
+                                        crate::diagnostics::log(format!("profile:waiting:{error}"));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else { match connections.poll(&mut manager, Instant::now()) {
                     Ok(true) => crate::diagnostics::log("connections:detached_outputs_restored"),
                     Err(error) => crate::diagnostics::log(format!(
                         "connections:correction_skipped_or_failed:{error}"
                     )),
                     Ok(false) => {}
-                }
+                } }
                 if !manager.has_pending_confirmation() {
                     if let Ok(color) = manager.color_state_signature() {
                         let needs_calibration = last_color.as_ref().is_some_and(|old| {
