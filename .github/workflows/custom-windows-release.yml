@@ -1,0 +1,32 @@
+name: Custom Windows release
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: write
+concurrency:
+  group: custom-windows-release
+  cancel-in-progress: true
+jobs:
+  build:
+    if: github.repository == 'Ambatuenjoyer/Monarch'
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@stable
+      - run: npm ci
+      - run: npm run version:bump -- 2.0.5
+      - run: npm run build:msi
+      - name: Publish installer
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $msi = Get-ChildItem -Path . -Recurse -Filter *.msi | Where-Object { $_.FullName -match 'bundle[\\/]msi' } | Select-Object -First 1
+          if (-not $msi) { throw 'MSI not found' }
+          $tag = "custom-2.0.5-${{ github.run_number }}"
+          gh release create $tag $msi.FullName --target "${{ github.sha }}" --title "Monarch custom build ${{ github.run_number }}" --generate-notes
